@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+published_ballots_*.csv
+*.zip
