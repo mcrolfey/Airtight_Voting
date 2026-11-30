@@ -10,7 +10,7 @@ from itertools import permutations
 
 from crypto import (canon, elgamal_encrypt, keygen, schnorr_sign, schnorr_verify,
                     prove_dlog, verify_dlog, prove_eq, verify_eq, combine_decryption,
-                    lagrange, RSAKey, rsa_blind, rsa_unblind, rsa_verify)
+                    lagrange, dkg_public, RSAKey, rsa_blind, rsa_unblind, rsa_verify)
 from ledger import block_hash
 from mixnet import shuffle, verify_shuffle
 
@@ -41,6 +41,8 @@ class ElectionParams:
     issuer_e: int
     writer_pks: dict
     booth_pks: dict
+    dkg_commitments: dict = field(default_factory=dict)   # dealer -> Feldman commitments
+    dkg_qualified: list = field(default_factory=list)     # dealers not disqualified
 
 
 # ---------------------------------------------------------------- ballot codecs
@@ -153,6 +155,7 @@ class PollingBooth:
         self.booth_id, self.G, self.eid = booth_id, G, eid
         self.sk, self.pk = keygen(G)
         self.marked_off = set()
+        self.queue = []
 
     def mark_off(self, voter_id):
         if voter_id in self.marked_off:
@@ -164,6 +167,24 @@ class PollingBooth:
         tx["booth_sig"] = schnorr_sign(self.G, self.sk,
                                        ("booth", self.eid, tx["contest"], tx["cred_pk"], tuple(tx["ct"])))
         return tx
+
+    def hold(self, tx):
+        """Booth ballots are NOT posted immediately: posting one seconds after a roll
+        mark-off would let an observer match ballot to voter by timing."""
+        self.queue.append(tx)
+
+    def release(self, submit, min_batch=10, closing=False):
+        """Post queued ballots in a random order, only once a batch is big enough
+        (or polls close). Returns how many were released."""
+        if len(self.queue) < min_batch and not closing:
+            return 0
+        batch, self.queue = self.queue, []
+        for i in range(len(batch) - 1, 0, -1):
+            j = secrets.randbelow(i + 1)
+            batch[i], batch[j] = batch[j], batch[i]
+        for tx in batch:
+            submit(tx)
+        return len(batch)
 
 
 class VoterDevice:
@@ -434,6 +455,13 @@ def verify_election(params, blocks, transcripts, issued_count):
         if not cond:
             raise VerificationError(msg)
 
+    need(params.dkg_qualified and len(params.dkg_qualified) >= params.threshold,
+         "election key was not produced by a distributed key generation")
+    pk, pub = dkg_public(G, params.dkg_commitments, params.dkg_qualified, sorted(params.trustee_pub))
+    need(pk == params.election_pk and pub == params.trustee_pub,
+         "election key / trustee shares don't match the public DKG commitments")
+    checks.append(f"election key derived from public DKG commitments of {len(params.dkg_qualified)} "
+                  f"qualified trustees (no single party ever held it)")
     ids = sorted(params.trustee_pub)[:params.threshold]
     acc = 1
     for i in ids:

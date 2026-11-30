@@ -232,3 +232,86 @@ def rsa_unblind(n, blind_sig, r):
 
 def rsa_verify(n, e, msg, sig):
     return isinstance(sig, int) and 0 < sig < n and pow(sig, e, n) == _fdh(n, msg)
+
+
+# ---------------------------------------------------------------- standard groups
+def _pi_bits(n):
+    """floor(pi * 2^n), via Machin's formula in fixed point (with guard bits)."""
+    guard = 64
+    one = 1 << (n + guard)
+
+    def atan_inv(x):
+        total, term, k, sign = 0, one // x, 1, 1
+        x2 = x * x
+        while term:
+            total += sign * (term // k)
+            term //= x2
+            k += 2
+            sign = -sign
+        return total
+    return (16 * atan_inv(5) - 4 * atan_inv(239)) >> guard
+
+
+def rfc3526_group(bits):
+    """RFC 3526 MODP safe-prime groups (2048 = group 14, 3072 = group 15).
+    p = 2^b - 2^(b-64) - 1 + 2^64 * (floor(2^(b-130) * pi) + c).
+    Rebuilt from the RFC's formula and re-checked for primality, so a typo can't slip in."""
+    c = {2048: 124476, 3072: 1690314}[bits]
+    p = 2 ** bits - 2 ** (bits - 64) - 1 + 2 ** 64 * (_pi_bits(bits - 130) + c)
+    q = (p - 1) // 2
+    assert is_probable_prime(q, 16) and is_probable_prime(p, 16), "RFC 3526 group failed primality check"
+    return Group(p, q, 4)
+
+
+# ---------------------------------------------------------------- distributed key generation
+class DKGParticipant:
+    """Joint-Feldman distributed key generation (Pedersen 1991).
+
+    Every trustee deals a random secret with Feldman-verifiable Shamir shares. The election
+    secret is the sum of the honest dealers' secrets, so NO ONE ever holds it, not even
+    during setup. Shares are checked against public commitments; a dealer caught sending
+    a bad share is disqualified.
+
+    Caveat: plain joint-Feldman lets a dealer slightly bias the public key (GJKR 1999).
+    That doesn't leak the key; production should use GJKR / Pedersen-commitment DKG."""
+
+    def __init__(self, tid, G, n, k):
+        self.tid, self.G, self.n, self.k = tid, G, n, k
+        self._coeffs = [G.rand() for _ in range(k)]
+        self.commitments = [pow(G.g, a, G.p) for a in self._coeffs]
+        self.received = {}
+
+    def share_for(self, j):
+        return sum(a * pow(j, e, self.G.q) for e, a in enumerate(self._coeffs)) % self.G.q
+
+    def receive(self, dealer, share, commitments):
+        """Check share against dealer's public commitments. Returns False = complaint."""
+        ok = pow(self.G.g, share, self.G.p) == feldman_expected(self.G, commitments, self.tid)
+        if ok:
+            self.received[dealer] = share
+        return ok
+
+    def final_share(self, qualified):
+        return sum(self.received[d] for d in qualified) % self.G.q
+
+
+def feldman_expected(G, commitments, j):
+    """g^{f(j)} computed from public commitments g^{a_e}."""
+    acc = 1
+    for e, C in enumerate(commitments):
+        acc = acc * pow(C, pow(j, e, G.q), G.p) % G.p
+    return acc
+
+
+def dkg_public(G, commitments_by_dealer, qualified, ids):
+    """Anyone can derive the election key and each trustee's public share from the commitments."""
+    pk = 1
+    for d in qualified:
+        pk = pk * commitments_by_dealer[d][0] % G.p
+    pub = {}
+    for j in ids:
+        acc = 1
+        for d in qualified:
+            acc = acc * feldman_expected(G, commitments_by_dealer[d], j) % G.p
+        pub[j] = acc
+    return pk, pub

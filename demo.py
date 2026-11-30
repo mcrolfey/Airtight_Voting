@@ -6,10 +6,11 @@ import copy
 import csv
 import random
 import secrets
+import sys
 import time
 from collections import Counter
 
-from crypto import Group, elgamal_encrypt, shamir_split, canon
+from crypto import Group, rfc3526_group, elgamal_encrypt, canon, DKGParticipant, dkg_public
 from election import (Contest, ElectionParams, CredentialIssuer, PollingBooth, VoterDevice,
                       Trustee, validate_tx, run_tally, verify_election, benaloh_check,
                       make_codec, VerificationError)
@@ -71,16 +72,35 @@ def section(t):
 def main():
     t0 = time.time()
     section("Setup")
-    G = Group.generate(256)
-    print(f"group: {G.p.bit_length()}-bit safe prime (DEMO SIZE - production: >=3072-bit or EC/PQ)")
+    bits = int(sys.argv[sys.argv.index("--group") + 1]) if "--group" in sys.argv else 256
+    if bits in (2048, 3072):
+        G = rfc3526_group(bits)
+        print(f"group: RFC 3526 {bits}-bit MODP group (production size; slow in pure Python)")
+    else:
+        G = Group.generate(bits)
+        print(f"group: {bits}-bit random safe prime (DEMO SIZE - use --group 3072 for production size)")
     eid = "FED2028"
 
-    x = secrets.randbelow(G.q - 1) + 1          # demo dealer; production: distributed key generation
-    shares = shamir_split(G, x, 5, 3)
-    trustees = [Trustee(i, s, G) for i, s in shares.items()]
-    election_pk = pow(G.g, x, G.p)
-    del x
-    print("5 trustees; any 3 can decrypt, 2 cannot")
+    # Distributed key generation: 5 trustees, threshold 3. Trustee 5 is malicious and
+    # sends trustee 2 a bad share; trustee 2's complaint gets trustee 5 disqualified.
+    N, K = 5, 3
+    parts = {i: DKGParticipant(i, G, N, K) for i in range(1, N + 1)}
+    commitments = {i: p.commitments for i, p in parts.items()}
+    disqualified = set()
+    for d, dealer in parts.items():
+        for j, recv in parts.items():
+            share = dealer.share_for(j)
+            if d == 5 and j == 2:
+                share = (share + 1) % G.q          # cheating dealer
+            if not recv.receive(d, share, commitments[d]):
+                print(f"[DKG] trustee {j} complains: share from trustee {d} doesn't match its commitments")
+                disqualified.add(d)
+    qualified = sorted(set(parts) - disqualified)
+    trustees = [Trustee(j, parts[j].final_share(qualified), G) for j in parts]
+    election_pk, trustee_pub = dkg_public(G, commitments, qualified, sorted(parts))
+    assert all(trustee_pub[t.tid] == t.pub for t in trustees)
+    print(f"[DKG] trustee(s) {sorted(disqualified)} disqualified; key built jointly by {qualified}. "
+          f"No one ever held the whole key. Any {K} of {N} trustees can decrypt.")
 
     roll = [f"VOTER-{i:03d}" for i in range(1, 81)]
     issuer = CredentialIssuer(roll)
@@ -89,7 +109,8 @@ def main():
     contests = {HOUSE.cid: HOUSE, SENATE.cid: SENATE}
     params = ElectionParams(eid, G, contests, election_pk, {t.tid: t.pub for t in trustees}, 3,
                             issuer.key.n, issuer.key.e, {w.wid: w.pk for w in writers},
-                            {booth.booth_id: booth.pk})
+                            {booth.booth_id: booth.pk},
+                            dkg_commitments=commitments, dkg_qualified=qualified)
     ledger = Ledger(G, writers, lambda tx, seen: validate_tx(params, tx, seen))
     print(f"{len(roll)} enrolled voters, {len(writers)} ledger writers (tolerates 1 malicious), 1 polling booth")
     print(f"contests: {HOUSE.cid} (IRV, 1 seat), {SENATE.cid} (STV, {SENATE.vacancies} seats, "
@@ -105,7 +126,11 @@ def main():
     def vote(vid, cid, ballot, channel="remote", to=None):
         dev = devices[vid]
         tx = dev.cast(dev.prepare(cid, ballot), channel=channel, booth=booth if channel == "booth" else None)
-        ledger.submit(tx, to=to)
+        if channel == "booth":
+            booth.hold(tx)                          # batched to hide timing
+            booth.release(ledger.submit)
+        else:
+            ledger.submit(tx, to=to)
         return tx
 
     section("Voting")
@@ -205,6 +230,9 @@ def main():
         truth[HOUSE.cid][vid], truth[SENATE.cid][vid] = house_vote(), senate_vote()
         vote(vid, HOUSE.cid, truth[HOUSE.cid][vid], channel)
         vote(vid, SENATE.cid, truth[SENATE.cid][vid], channel)
+    n_final = booth.release(ledger.submit, closing=True)
+    print(f"[G] booth ballots are posted in shuffled batches of >= 10, never one-by-one after a mark-off "
+          f"({n_final} released at close of poll)")
     ledger.run()
     print(f"ledger: {len(ledger.blocks)} blocks, {sum(len(b.txs) for b in ledger.blocks)} ballot txs")
 
@@ -265,6 +293,9 @@ def main():
     blocks = copy.deepcopy(ledger.blocks)
     blocks[1].txs.pop()
     attempt("ballot deleted from chain", params, blocks, transcripts, n)
+    import dataclasses
+    attempt("authority swaps in its own election key", dataclasses.replace(params, election_pk=pow(G.g, 12345, G.p)),
+            ledger.blocks, transcripts, n)
     attempt("issuer under-reports credentials", params, ledger.blocks, transcripts, 40)
     print(f"\ndone in {time.time() - t0:.1f}s")
 

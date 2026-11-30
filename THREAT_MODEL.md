@@ -11,9 +11,9 @@ can link a ballot to a voter.
 | **Credential issuer** | AEC / state commission | Mint extra credentials (ballot stuffing); refuse a voter | Learn which credential is whose (blind signature) | Publish issued count per division; verifier checks votes ≤ issued; audit issued count against roll mark-offs; voters can complain if refused |
 | **Ledger writers** | 7–21 orgs: commissions, parties, universities, media, NGOs | Censor ballots; stall the chain (> f bad); with > n/3 colluding: sign two conflicting chains | Forge or alter ballots (each is voter-signed and carries proofs) | Voter submits to several writers and gets a signed inclusion receipt; missing receipt means resubmit or go in person; conflicting signed blocks are cryptographic evidence of misconduct; extended voting period |
 | **Mixers** | 3+ independent orgs | Nothing undetectable. A dishonest shuffle fails its proof | Break ballot/credential unlinking unless **all** mixers collude | Many mixers in different jurisdictions |
-| **Trustees** | k-of-n (e.g. 5-of-9) | With ≥ k colluding: decrypt individual ballots **before** mixing (links ballot to credential, and timing could link to a person) | Fake a decryption (Chaum-Pedersen proofs) | Diverse trustees; distributed key generation; hardware security modules; k high enough |
+| **Trustees** | k-of-n (e.g. 5-of-9) | With ≥ k colluding: decrypt individual ballots **before** mixing (links ballot to credential, and timing could link to a person) | Fake a decryption (Chaum-Pedersen proofs) | Diverse trustees; distributed key generation (implemented, with bad-share disqualification); hardware security modules; k high enough |
 | **Voter device** | Phone/PC or booth machine | Change the vote before encryption; leak the vote | Avoid detection at scale (Benaloh challenge) | Cast-or-challenge, open-source reproducible app, in-person option |
-| **Booth** | Polling place | Attest a voter who wasn't there (override someone's remote vote) | Create credentials | Booth attestations are logged and auditable; roll mark-off reconciliation |
+| **Booth** | Polling place | Attest a voter who wasn't there (override someone's remote vote) | Create credentials | Booth attestations are logged and auditable; roll mark-off reconciliation; ballots released in shuffled batches so timing can't link them to mark-offs |
 | **Node operators (anyone)** | Public | Nothing. They only read and verify | Change anything | n/a. More verifiers means more scrutiny |
 
 ### So yes, fixed writers can be corrupted. Why it's still the right choice
@@ -34,9 +34,17 @@ damage is limited to censorship, which voters can detect and route around.
 
 ## Known gaps in this prototype (must be fixed before any real use)
 
-1. Demo-size 256-bit group. Production needs ≥ 3072-bit or elliptic curves, plus a plan for
-   *long-term* privacy (the ledger is permanent, so post-quantum or "everlasting privacy" schemes).
-2. Trustee key uses a trusted dealer. Production needs distributed key generation (Pedersen/GJKR).
+1. ~~Demo-size group.~~ **Partly fixed:** `python demo.py --group 3072` (or `2048`) uses the
+   standard RFC 3526 groups, rebuilt from the RFC's formula and primality-checked at startup.
+   The default stays at 256 bits only so the pure-Python demo runs fast. **Still open:**
+   *long-term* privacy. The ledger is permanent, so a future quantum computer could decrypt
+   today's ElGamal ciphertexts. That needs post-quantum or "everlasting privacy" schemes.
+2. ~~Trusted dealer.~~ **Fixed:** the election key is created by joint-Feldman distributed key
+   generation (`DKGParticipant`). No one ever holds the whole key. Shares are checked against
+   public commitments, and a trustee who sends a bad share is disqualified (the demo shows this).
+   The public verifier re-derives the election key and every trustee's share from the
+   commitments, so a swapped-in key is caught. **Remaining:** joint-Feldman lets a dealer
+   slightly bias the public key (this doesn't leak it). Production should use GJKR.
 3. Cut-and-choose shuffle proof. Production needs a compact proof (Bayer-Groth / Terelius-Wikström).
 4. No proof that a ballot is well-formed. Malformed ballots decrypt as informal. Acceptable,
    but they reveal "someone cast garbage".
@@ -46,8 +54,10 @@ damage is limited to censorship, which voters can detect and route around.
 7. In-person override reuses the voter's credential. If the voter has lost their device or it
    was confiscated, they need a way to revoke it anonymously at the booth. **Open problem.**
    The JCJ/Civitas fake-credential approach is one direction.
-8. Timing side channel: a booth ballot is posted moments after a mark-off. Mitigate by batching
-   booth ballots.
+8. ~~Booth timing side channel.~~ **Fixed:** booths hold ballots and post them in shuffled
+   batches of at least 10 (or at close of poll), so a ballot can't be matched to a mark-off by
+   time. **Remaining:** a small booth with very few voters still has a small anonymity set.
+   Release at close of poll there.
 9. No accessibility, multilingual or usability work. These are critical for compulsory voting.
 10. The Senate STV count follows the AEC rules: whole-vote truncation, weighted inclusive Gregory
     surpluses, and exclusions moved in parcels by transfer value. On all 361,048 real formal

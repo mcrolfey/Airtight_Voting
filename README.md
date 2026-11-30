@@ -11,7 +11,7 @@ A research prototype of an **end-to-end verifiable voting system for Australian 
 3. **Public ledger.** A fixed set of independent writers orders ballots into blocks; a block needs signatures from at least 2f+1 writers, which tolerates f < n/3 bad writers. Anyone can run a verifier node. Writers can't forge ballots, and voters get inclusion receipts, so censorship can be detected and routed around.
 4. **Re-voting.** The last vote counts, and an in-person vote always overrides a remote one. This is the defence against coercion.
 5. **Mix-net.** Verifiable shuffles unlink ballots from credentials.
-6. **Threshold decryption.** Any 3 of 5 trustees can decrypt, each with a proof that the decryption is correct.
+6. **Threshold decryption.** The election key is created by distributed key generation, so no one ever holds the whole key. Any 3 of 5 trustees can decrypt, each with a proof that the decryption is correct.
 7. **Public anonymous ballots and the count.** Decrypted ballots are published with no identity attached. The House count is instant-runoff; the Senate count is STV following AEC rules.
 8. **Verifier.** Anyone can recheck every signature, proof and count.
 
@@ -20,7 +20,8 @@ A research prototype of an **end-to-end verifiable voting system for Australian 
 Requires Python 3.9+, no dependencies.
 
 ```
-python demo.py
+python demo.py                 # fast, demo-size 256-bit group
+python demo.py --group 3072    # production-size RFC 3526 group (much slower in pure Python)
 ```
 
 This simulates a federal election with one House division and the NSW Senate, including attacks: phone malware, coercion, writer censorship, copied ballots, forged credentials, ballot stuffing and tampering after the vote. The public verifier catches all of them.
