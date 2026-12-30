@@ -3,18 +3,19 @@
 Run:  python demo.py
 """
 import copy
+import dataclasses
 import csv
 import random
-import secrets
 import sys
 import time
 from collections import Counter
 
-from crypto import Group, rfc3526_group, elgamal_encrypt, canon, DKGParticipant, dkg_public
+from crypto import Group, rfc3526_group, elgamal_encrypt, canon, DKGParticipant, dkg_public, rsa_blind, rsa_unblind
 from election import (Contest, ElectionParams, CredentialIssuer, PollingBooth, VoterDevice,
                       Trustee, validate_tx, run_tally, verify_election, benaloh_check,
-                      make_codec, VerificationError)
+                      make_codec, cred_message, VerificationError)
 from ledger import Ledger, Writer, tx_id
+from record import save, load
 
 rng = random.Random(2026)   # only for simulated voter preferences, not crypto
 
@@ -103,15 +104,19 @@ def main():
           f"No one ever held the whole key. Any {K} of {N} trustees can decrypt.")
 
     roll = [f"VOTER-{i:03d}" for i in range(1, 81)]
-    issuer = CredentialIssuer(roll)
+    # two independent organisations each check the roll and sign every credential
+    issuers = [CredentialIssuer(name, roll) for name in ("COMMISSION", "INDEPENDENT-AUDITOR")]
     writers = [Writer(i, G) for i in range(4)]
     booth = PollingBooth("PARRAMATTA-NORTH-1", G, eid)
     contests = {HOUSE.cid: HOUSE, SENATE.cid: SENATE}
     params = ElectionParams(eid, G, contests, election_pk, {t.tid: t.pub for t in trustees}, 3,
-                            issuer.key.n, issuer.key.e, {w.wid: w.pk for w in writers},
+                            {i.name: (i.key.n, i.key.e) for i in issuers}, len(roll),
+                            {w.wid: w.pk for w in writers},
                             {booth.booth_id: booth.pk},
                             dkg_commitments=commitments, dkg_qualified=qualified)
-    ledger = Ledger(G, writers, lambda tx, seen: validate_tx(params, tx, seen))
+    ledger = Ledger(G, writers, lambda tx, seen: validate_tx(params, tx, seen),
+                    genesis=params.fingerprint())
+    print(f"election fingerprint (published before voting): {params.fingerprint()}")
     print(f"{len(roll)} enrolled voters, {len(writers)} ledger writers (tolerates 1 malicious), 1 polling booth")
     print(f"contests: {HOUSE.cid} (IRV, 1 seat), {SENATE.cid} (STV, {SENATE.vacancies} seats, "
           f"{len(SENATE.groups)} groups + {len(UNGROUPED)} ungrouped)")
@@ -120,7 +125,7 @@ def main():
     devices = {}
     for vid in roll[:75]:     # 5 voters don't vote
         dev = VoterDevice(params)
-        dev.obtain_credential(issuer, vid)
+        dev.obtain_credential(issuers, vid)
         devices[vid] = dev
 
     def vote(vid, cid, ballot, channel="remote", to=None):
@@ -190,12 +195,18 @@ def main():
     ledger.run()
     copy_tx = devices["VOTER-007"].build_tx(SENATE.cid, tx6["ct"], tx6["pok"], "remote")
     forged = VoterDevice(params)
-    forged.cred_sig = 12345
+    forged.cred_sig = {i.name: 12345 for i in issuers}
     forged_tx = forged.cast(forged.prepare(SENATE.cid, senate_vote()))
     d8 = devices["VOTER-008"]
-    unattested = d8.cast(d8.prepare(HOUSE.cid, house_vote()), channel="booth")
+    fake_booth = PollingBooth(booth.booth_id, G, eid)        # right name, wrong signing key
+    unattested = d8.cast(d8.prepare(HOUSE.cid, house_vote()), channel="booth", booth=fake_booth)
     wrong_contest = d8.build_tx("SENATE-VIC", tx6["ct"], tx6["pok"], "remote")
-    attacks = [("copied Senate ciphertext", copy_tx), ("forged credential", forged_tx),
+    half = VoterDevice(params)      # corrupt commission signs an extra credential on its own
+    n0, e0 = params.issuer_keys["COMMISSION"]
+    blinded, rr = rsa_blind(n0, e0, cred_message(eid, half.pk))
+    half.cred_sig = {"COMMISSION": rsa_unblind(n0, issuers[0].key.sign_blinded(blinded), rr)}
+    stuffed = half.cast(half.prepare(HOUSE.cid, HOUSE.candidates))
+    attacks = [("ballot stuffed by a corrupt commission acting alone", stuffed), ("copied Senate ciphertext", copy_tx), ("forged credential", forged_tx),
                ("fake in-person ballot", unattested), ("ballot for a contest that doesn't exist", wrong_contest)]
     for _, t in attacks:
         ledger.submit(t)
@@ -205,7 +216,7 @@ def main():
                                   else "REJECTED - " + ledger.rejections.get(tx_id(t), "?")))
     for who in ("VOTER-005", "NOT-ENROLLED"):
         try:
-            issuer.issue(who, 42)
+            issuers[0].issue(who, 42)
         except PermissionError as e:
             print(f"[E] credential request: REFUSED - {e}")
 
@@ -236,10 +247,13 @@ def main():
     ledger.run()
     print(f"ledger: {len(ledger.blocks)} blocks, {sum(len(b.txs) for b in ledger.blocks)} ballot txs")
 
+    close = ledger.close()
+    print(f"polls closed: writers certify {close['height']} blocks as the complete chain")
+
     transcripts = {}
     for contest in (HOUSE, SENATE):
         section(f"Tally {contest.cid} (mix-net -> threshold decryption -> {contest.kind.upper()} count)")
-        tr = run_tally(params, ledger.blocks, trustees, contest.cid)
+        tr = run_tally(params, ledger.blocks, close, trustees, contest.cid)
         transcripts[contest.cid] = tr
         res = tr["result"]
         print(f"{len(tr['plaintexts'])} ballots, {res['informal']} informal"
@@ -268,35 +282,46 @@ def main():
         assert counted == expected, f"{contest.cid}: tally does not match intent!"
         print("ground truth check: every intended ballot counted exactly once; coerced/superseded ones excluded")
 
-    section("Public verification (what any node operator runs)")
-    for c in verify_election(params, ledger.blocks, transcripts, len(issuer.issued)):
+    issued = {i.name: len(i.issued) for i in issuers}
+    save("election_record.json", params, ledger.blocks, close, transcripts, issued)
+    section("Public verification (from the published file only)")
+    for c in verify_election(*load("election_record.json")):
         print("  PASS", c)
+    print(f"\nanyone can repeat this:\n  python verify.py election_record.json --expect {params.fingerprint()}")
 
     section("Tamper tests (verifier must catch each)")
-    n = len(issuer.issued)
     senate_codec = make_codec(G, SENATE)
+    base = {"params": params, "blocks": ledger.blocks, "close": close, "transcripts": transcripts, "issued": issued}
 
-    def tampered(fn):
-        t = copy.deepcopy(transcripts)
-        fn(t)
-        return t
-    attempt("Senate mixer 1 swaps a ballot", params, ledger.blocks, tampered(lambda t: t[SENATE.cid]["mixes"][1]["out"].__setitem__(
-        0, elgamal_encrypt(G, election_pk, senate_codec.encode({"atl": ["E-LIBERTY"], "btl": []}))[0])), n)
-    attempt("Senate ballot altered after decryption", params, ledger.blocks, tampered(lambda t: t[SENATE.cid]["plaintexts"].__setitem__(
-        0, {"atl": ["E-LIBERTY"], "btl": []})), n)
-    attempt("wrong Senate senator announced", params, ledger.blocks, tampered(lambda t: t[SENATE.cid]["result"]["elected"].__setitem__(
-        5, "ABBOTT")), n)
-    attempt("wrong Senate quota announced", params, ledger.blocks, tampered(lambda t: t[SENATE.cid]["result"].__setitem__(
-        "quota", t[SENATE.cid]["result"]["quota"] - 1)), n)
-    attempt("wrong House winner announced", params, ledger.blocks, tampered(lambda t: t[HOUSE.cid]["result"]["elected"].__setitem__(
-        0, "EVANS")), n)
-    blocks = copy.deepcopy(ledger.blocks)
-    blocks[1].txs.pop()
-    attempt("ballot deleted from chain", params, blocks, transcripts, n)
-    import dataclasses
-    attempt("authority swaps in its own election key", dataclasses.replace(params, election_pk=pow(G.g, 12345, G.p)),
-            ledger.blocks, transcripts, n)
-    attempt("issuer under-reports credentials", params, ledger.blocks, transcripts, 40)
+    def tamper(name, fn):
+        rec = copy.deepcopy(base)
+        fn(rec)
+        attempt(name, *rec.values())
+
+    def swap_all(rec):          # the attack that beat the previous version
+        mix = rec["transcripts"][SENATE.cid]["mixes"][1]
+        fake = senate_codec.encode({"atl": ["E-LIBERTY"], "btl": []})
+        mix["out"] = [elgamal_encrypt(G, election_pk, fake)[0] for _ in mix["out"]]
+        for k, v in mix["proof"].items():
+            if isinstance(v, list):
+                mix["proof"][k] = []
+
+    sen = lambda rec: rec["transcripts"][SENATE.cid]
+    tamper("mixer replaces every ballot, sends an empty proof", swap_all)
+    tamper("mixer swaps one ballot", lambda r: sen(r)["mixes"][1]["out"].__setitem__(
+        0, elgamal_encrypt(G, election_pk, senate_codec.encode({"atl": ["E-LIBERTY"], "btl": []}))[0]))
+    tamper("a mixer is skipped", lambda r: sen(r)["mixes"].pop())
+    tamper("ballot altered after decryption", lambda r: sen(r)["plaintexts"].__setitem__(
+        0, {"atl": ["E-LIBERTY"], "btl": []}))
+    tamper("wrong senator announced", lambda r: sen(r)["result"]["elected"].__setitem__(5, "ABBOTT"))
+    tamper("wrong quota announced", lambda r: sen(r)["result"].__setitem__("quota", 1))
+    tamper("wrong House winner announced", lambda r: r["transcripts"][HOUSE.cid]["result"].__setitem__("elected", ["EVANS"]))
+    tamper("ballot deleted from a block", lambda r: r["blocks"][1].txs.pop())
+    tamper("last block quietly dropped", lambda r: r["blocks"].pop())
+    tamper("authority swaps in its own election key", lambda r: r.__setitem__(
+        "params", dataclasses.replace(params, election_pk=pow(G.g, 12345, G.p))))
+    tamper("candidate order changed after voting", lambda r: r["params"].contests[HOUSE.cid].candidates.reverse())
+    tamper("one issuer reports fewer credentials", lambda r: r["issued"].__setitem__("COMMISSION", 40))
     print(f"\ndone in {time.time() - t0:.1f}s")
 
 

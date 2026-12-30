@@ -93,6 +93,11 @@ class Group:
     def in_subgroup(self, x):
         return isinstance(x, int) and 1 <= x < self.p and pow(x, self.q, self.p) == 1
 
+    def is_valid(self):
+        """Verifiers must not trust a published group: a weak one would break every proof."""
+        return (self.p == 2 * self.q + 1 and self.g == 4
+                and is_probable_prime(self.q) and is_probable_prime(self.p))
+
     def chal(self, *parts):
         return H(*parts) % self.q
 

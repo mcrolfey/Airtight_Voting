@@ -8,10 +8,10 @@ can link a ballot to a voter.
 
 | Role | Who (proposal) | If corrupted, they CAN | They CANNOT | Mitigation |
 |---|---|---|---|---|
-| **Credential issuer** | AEC / state commission | Mint extra credentials (ballot stuffing); refuse a voter | Learn which credential is whose (blind signature) | Publish issued count per division; verifier checks votes ≤ issued; audit issued count against roll mark-offs; voters can complain if refused |
-| **Ledger writers** | 7–21 orgs: commissions, parties, universities, media, NGOs | Censor ballots; stall the chain (> f bad); with > n/3 colluding: sign two conflicting chains | Forge or alter ballots (each is voter-signed and carries proofs) | Voter submits to several writers and gets a signed inclusion receipt; missing receipt means resubmit or go in person; conflicting signed blocks are cryptographic evidence of misconduct; extended voting period |
+| **Credential issuers** | 2+ independent bodies, e.g. AEC and an auditor | **All** colluding: mint extra credentials (ballot stuffing), up to the number of enrolled non-voters without detection. Any one alone: refuse a voter | Learn which credential is whose (blind signature) | Every credential needs every issuer's signature; issuers' counts must agree; verifier checks votes ≤ issued ≤ enrolled; audit issued count against roll mark-offs; voters can complain if refused |
+| **Ledger writers** | 7–21 orgs: commissions, parties, universities, media, NGOs | Censor ballots; stall the chain (> f bad); delay ballots, though the voter's signed sequence number decides which one counts; with ≥ n/3 colluding: sign two conflicting chains | Forge or alter ballots (each is voter-signed and carries proofs) | Voter submits to several writers and gets a signed inclusion receipt; missing receipt means resubmit or go in person; conflicting signed blocks are cryptographic evidence of misconduct; extended voting period |
 | **Mixers** | 3+ independent orgs | Nothing undetectable. A dishonest shuffle fails its proof | Break ballot/credential unlinking unless **all** mixers collude | Many mixers in different jurisdictions |
-| **Trustees** | k-of-n (e.g. 5-of-9) | With ≥ k colluding: decrypt individual ballots **before** mixing (links ballot to credential, and timing could link to a person) | Fake a decryption (Chaum-Pedersen proofs) | Diverse trustees; distributed key generation (implemented, with bad-share disqualification); hardware security modules; k high enough |
+| **Trustees** | k-of-n (e.g. 5-of-9) | With ≥ k colluding: decrypt individual ballots **before** mixing (links ballot to credential, and timing could link to a person) | Fake a decryption (Chaum-Pedersen proofs) | Diverse trustees; each checks the closed chain and all shuffles before decrypting; distributed key generation (implemented, with bad-share disqualification); hardware security modules; k high enough |
 | **Voter device** | Phone/PC or booth machine | Change the vote before encryption; leak the vote | Avoid detection at scale (Benaloh challenge) | Cast-or-challenge, open-source reproducible app, in-person option |
 | **Booth** | Polling place | Attest a voter who wasn't there (override someone's remote vote) | Create credentials | Booth attestations are logged and auditable; roll mark-off reconciliation; ballots released in shuffled batches so timing can't link them to mark-offs |
 | **Node operators (anyone)** | Public | Nothing. They only read and verify | Change anything | n/a. More verifiers means more scrutiny |
@@ -26,8 +26,13 @@ damage is limited to censorship, which voters can detect and route around.
 
 ## Accepted risks (by decision)
 
-- **Coercion:** mitigated by re-voting (last vote counts) and in-person override. It isn't eliminated.
-  A coercer who confiscates your credential device can still be overridden in person.
+- **Coercion: only weakly mitigated.** Earlier versions of this document overstated this.
+  Re-voting and in-person override work only against a coercer who doesn't check the ledger.
+  Every ballot shows its credential key, so a coercer who saw yours can **watch for a re-vote or
+  in-person vote**. A voter can also **prove how they voted** by revealing their device's
+  encryption randomness, so votes can be sold. A coercer who takes the device takes the
+  credential with it (gap 7). Real coercion resistance needs a different design (JCJ/Civitas or
+  deniable re-voting). Until then, only supervised in-person voting protects against this.
 - **Public ballots and fingerprinting:** decrypted, anonymous ballots are published. A buyer could
   demand a unique preference pattern. With 5 candidates (120 orderings) this is weak. For Senate
   below-the-line it's strong (the AEC already publishes this data today).
@@ -45,7 +50,10 @@ damage is limited to censorship, which voters can detect and route around.
    The public verifier re-derives the election key and every trustee's share from the
    commitments, so a swapped-in key is caught. **Remaining:** joint-Feldman lets a dealer
    slightly bias the public key (this doesn't leak it). Production should use GJKR.
-3. Cut-and-choose shuffle proof. Production needs a compact proof (Bayer-Groth / Terelius-Wikström).
+3. ~~Cut-and-choose shuffle proof.~~ **Fixed:** replaced with a Terelius-Wikström proof. The old
+   verifier had a critical bug: it accepted an *empty* proof, so one mixer could replace every
+   ballot undetected. Its 40 rounds were also weak enough to cheat by brute force offline.
+   **Remaining:** the new proof is our own implementation and needs expert review.
 4. No proof that a ballot is well-formed. Malformed ballots decrypt as informal. Acceptable,
    but they reveal "someone cast garbage".
 5. Plain-hash blind RSA. Production should use RFC 9474 (RSABSSA-PSS).
@@ -66,8 +74,13 @@ damage is limited to censorship, which voters can detect and route around.
     drawing lots, bulk exclusion isn't used, and only one state and election has been checked,
     and only on the final result, not count by count. State upper houses and
     optional-preferential rules aren't implemented.
-11. Senate ballots go into one ciphertext. The demo group fits about 40 preferences below the line.
+11. Senate ballots go into one ciphertext. The demo group fits about 34 preferences below the line.
     A 3072-bit group fits a full NSW-size ballot. Larger contests would need ballots split across
     several ciphertexts that are shuffled together.
-12. Not legal under current electoral Acts. It would need legislation, formal certification and
+12. The fingerprint of the election parameters must be published widely *before* voting, and
+    verifiers must compare it (`verify.py --expect`). Otherwise someone could publish a completely
+    fake election that is consistent with itself.
+13. Trustee disqualification during key generation, and issuers' credential counts, are reported
+    but not backed by signed public evidence.
+14. Not legal under current electoral Acts. It would need legislation, formal certification and
     years of public review.

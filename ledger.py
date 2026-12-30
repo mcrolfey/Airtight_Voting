@@ -1,13 +1,25 @@
 """Permissioned-write, public-read bulletin board ("the blockchain").
 
 A fixed set of independent writers order ballots into blocks; a block is final
-when 2f+1 of n writers sign it (BFT quorum, tolerates f < n/3 bad writers).
+when a BFT quorum of writers sign it (tolerates f < n/3 bad writers). When polls close, a
+quorum signs a closing certificate, so nobody can later drop the final blocks or add more.
 Writers CANNOT forge or alter ballots (every ballot carries its own voter
 signature + credential + proofs); the worst they can do is censor or stall.
 Anyone can replicate the chain and verify everything (see election.verify_election).
 """
 from dataclasses import dataclass, field
 from crypto import H, keygen, schnorr_sign
+
+
+def quorum_size(n):
+    """Smallest quorum where any two overlap in an honest writer: ceil((n + f + 1) / 2).
+    (2f+1 is only right when n = 3f+1; with n = 5 it would allow two conflicting chains.)"""
+    f = (n - 1) // 3
+    return (n + f) // 2 + 1
+
+
+def close_message(height, head):
+    return ("close", height, head)
 
 
 def tx_id(tx):
@@ -37,10 +49,11 @@ class Writer:
 
 
 class Ledger:
-    def __init__(self, G, writers, validate):
+    def __init__(self, G, writers, validate, genesis):
         self.G, self.writers, self.validate = G, writers, validate
-        f = (len(writers) - 1) // 3
-        self.quorum = 2 * f + 1
+        self.genesis = genesis          # fingerprint of the published election parameters
+        self.closed = None
+        self.quorum = quorum_size(len(writers))
         self.blocks = []
         self.rejections = {}   # tx_id -> reason
         self.round = 0         # proposer rotates every round (view change), even if no block
@@ -64,11 +77,21 @@ class Ledger:
                 return b.height, b.hash
         return None
 
+    def close(self):
+        """End of polling: a quorum certifies the final height and head hash."""
+        head = self.blocks[-1].hash if self.blocks else self.genesis
+        msg = close_message(len(self.blocks), head)
+        self.closed = {"height": len(self.blocks), "head": head,
+                       "sigs": {w.wid: schnorr_sign(self.G, w.sk, msg) for w in self.writers}}
+        return self.closed
+
     def step(self):
+        if self.closed:
+            raise RuntimeError("polls are closed")
         height = len(self.blocks)
         proposer = self.writers[self.round % len(self.writers)]
         self.round += 1
-        prev = self.blocks[-1].hash if self.blocks else "genesis"
+        prev = self.blocks[-1].hash if self.blocks else self.genesis
         ids, seen = self._chain_state()
 
         txs, keep = [], []

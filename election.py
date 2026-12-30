@@ -4,14 +4,14 @@ One credential per voter per election event; each voter casts one ballot per con
 (e.g. their House division and their state's Senate contest), each as its own tx.
 """
 import secrets
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from fractions import Fraction
 from itertools import permutations
 
-from crypto import (canon, elgamal_encrypt, keygen, schnorr_sign, schnorr_verify,
+from crypto import (H, elgamal_encrypt, keygen, schnorr_sign, schnorr_verify,
                     prove_dlog, verify_dlog, prove_eq, verify_eq, combine_decryption,
-                    lagrange, dkg_public, RSAKey, rsa_blind, rsa_unblind, rsa_verify)
-from ledger import block_hash
+                    dkg_public, RSAKey, rsa_blind, rsa_unblind, rsa_verify)
+from ledger import block_hash, close_message, quorum_size
 from mixnet import shuffle, verify_shuffle
 
 
@@ -37,12 +37,26 @@ class ElectionParams:
     election_pk: int
     trustee_pub: dict
     threshold: int
-    issuer_n: int
-    issuer_e: int
+    issuer_keys: dict               # issuer name -> (n, e); a credential needs ALL of them
+    enrolled: int                   # number of voters on the roll
     writer_pks: dict
     booth_pks: dict
     dkg_commitments: dict = field(default_factory=dict)   # dealer -> Feldman commitments
     dkg_qualified: list = field(default_factory=list)     # dealers not disqualified
+    n_mixers: int = 3
+
+    def fingerprint(self):
+        """Hash of everything above. Published before voting; the chain's first block links to it."""
+        parts = []
+        for f in fields(self):
+            v = getattr(self, f.name)
+            if f.name == "G":
+                v = (v.p, v.q, v.g)
+            elif f.name == "contests":
+                v = [(k, c.cid, c.kind, c.candidates, c.vacancies, list(c.groups.items()))
+                     for k, c in v.items()]
+            parts.append((f.name, v))
+        return format(H("params", parts), "064x")
 
 
 # ---------------------------------------------------------------- ballot codecs
@@ -68,7 +82,7 @@ class SenateCodec:
     as a bit string mapped into the group. Too many orderings for a lookup table, so
     we embed the integer directly: m if m is a quadratic residue, else p - m.
 
-    Capacity: ~(group bits - 1). The 256-bit demo group fits ~40 BTL preferences;
+    Capacity: ~(group bits - 1). The 256-bit demo group fits ~34 BTL preferences;
     a 3072-bit production group fits a full NSW-size (~80 candidate) ballot."""
     GB, CB = 5, 7   # bits per group index / candidate index
 
@@ -125,7 +139,7 @@ def cred_message(eid, cred_pk):
     return repr(("credential", eid, cred_pk))
 
 
-BODY_FIELDS = ("type", "election", "contest", "cred_pk", "cred_sig", "ct", "pok", "channel", "nonce")
+BODY_FIELDS = ("type", "election", "contest", "cred_pk", "cred_sig", "ct", "pok", "channel", "seq")
 
 
 def ballot_body(tx):
@@ -134,9 +148,10 @@ def ballot_body(tx):
 
 # ---------------------------------------------------------------- roles
 class CredentialIssuer:
-    """Electoral commission: checks the roll, blind-signs ONE anonymous credential per voter."""
-    def __init__(self, roll, rsa_bits=2048):
-        self.key = RSAKey.generate(rsa_bits)
+    """Checks the roll and blind-signs ONE anonymous credential per voter. Several independent
+    issuers must each sign, so ballot stuffing needs all of them to collude."""
+    def __init__(self, name, roll, rsa_bits=2048):
+        self.name, self.key = name, RSAKey.generate(rsa_bits)
         self.roll = set(roll)
         self.issued = set()
 
@@ -193,15 +208,18 @@ class VoterDevice:
         self.params, self.cheat = params, cheat
         self.codecs = {cid: make_codec(params.G, c) for cid, c in params.contests.items()}
         self.sk, self.pk = keygen(params.G)
-        self.cred_sig = None
+        self.cred_sig = {}
+        self.seq = 0
 
-    def obtain_credential(self, issuer, voter_id):
-        p = self.params
-        msg = cred_message(p.election_id, self.pk)
-        blinded, r = rsa_blind(p.issuer_n, p.issuer_e, msg)
-        sig = rsa_unblind(p.issuer_n, issuer.issue(voter_id, blinded), r)
-        assert rsa_verify(p.issuer_n, p.issuer_e, msg, sig)
-        self.cred_sig = sig
+    def obtain_credential(self, issuers, voter_id):
+        msg = cred_message(self.params.election_id, self.pk)
+        for issuer in issuers:
+            n, e = self.params.issuer_keys[issuer.name]
+            blinded, r = rsa_blind(n, e, msg)
+            sig = rsa_unblind(n, issuer.issue(voter_id, blinded), r)
+            if not rsa_verify(n, e, msg, sig):
+                raise ValueError(f"{issuer.name} returned a bad credential signature")
+            self.cred_sig[issuer.name] = sig
 
     def prepare(self, contest, ballot):
         """Encrypt. The voter may now either CAST or CHALLENGE (Benaloh)."""
@@ -211,18 +229,24 @@ class VoterDevice:
         return {"contest": contest, "ct": ct, "r": r, "shown": ballot}
 
     def challenge(self, prepared):
+        """Reveal the randomness. The ballot is spoiled: casting it would expose the vote."""
+        prepared["spoiled"] = True
         return prepared["contest"], prepared["ct"], prepared["shown"], prepared["r"]
 
     def cast(self, prepared, channel="remote", booth=None):
+        if prepared.get("spoiled"):
+            raise ValueError("a challenged ballot can never be cast; encrypt a fresh one")
+        prepared["spoiled"] = True
         p, ct = self.params, prepared["ct"]
         pok = prove_dlog(p.G, p.G.g, prepared["r"], (p.election_id, prepared["contest"], self.pk, ct[1]))
         return self.build_tx(prepared["contest"], ct, pok, channel, booth)
 
     def build_tx(self, contest, ct, pok, channel, booth=None):
         p = self.params
+        self.seq += 1                # signed, so ledger writers can't reorder a voter's ballots
         tx = {"type": "ballot", "election": p.election_id, "contest": contest, "cred_pk": self.pk,
               "cred_sig": self.cred_sig, "ct": tuple(ct), "pok": pok,
-              "channel": channel, "nonce": secrets.token_hex(8)}
+              "channel": channel, "seq": self.seq}
         tx["sig"] = schnorr_sign(p.G, self.sk, ballot_body(tx))
         return booth.attest(tx) if booth else tx
 
@@ -243,6 +267,13 @@ class Trustee:
         d = pow(ct[0], self._x, G.p)
         return d, prove_eq(G, G.g, self.pub, ct[0], d, self._x, context)
 
+    def decrypt_contest(self, params, blocks, close, cid, mixes):
+        """Each trustee checks the closed chain and every shuffle ITSELF before using its key.
+        Otherwise a cheat could feed it unshuffled ballots and learn how credentials voted."""
+        txs = verify_chain(params, blocks, close)
+        cts = verify_mixes(params, final_ballots(txs, cid)[0], cid, mixes)
+        return [self.partial_decrypt(ct, (params.election_id, cid, "dec", i)) for i, ct in enumerate(cts)]
+
 
 # ---------------------------------------------------------------- ledger rules
 def validate_tx(params, tx, seen):
@@ -250,13 +281,20 @@ def validate_tx(params, tx, seen):
     try:
         if tx.get("type") != "ballot" or tx.get("election") != eid:
             return False, "wrong type/election"
+        # no unsigned extras: they could smuggle in an identity, or change the receipt's tx id
+        if set(tx) != set(BODY_FIELDS) | {"sig"} | ({"booth_id", "booth_sig"} if tx["channel"] == "booth" else set()):
+            return False, "missing or unexpected fields"
+        if type(tx["seq"]) is not int or not 0 < tx["seq"] < 2 ** 32:
+            return False, "bad sequence number"
         if tx["contest"] not in params.contests:
             return False, "unknown contest"
         y = tx["cred_pk"]
         if not G.in_subgroup(y):
             return False, "bad credential key"
-        if not rsa_verify(params.issuer_n, params.issuer_e, cred_message(eid, y), tx["cred_sig"]):
-            return False, "credential not signed by the electoral commission"
+        sigs = tx["cred_sig"]
+        if set(sigs) != set(params.issuer_keys) or not all(
+                rsa_verify(n, e, cred_message(eid, y), sigs[name]) for name, (n, e) in params.issuer_keys.items()):
+            return False, "credential not signed by every issuer"
         ct = tuple(tx["ct"])
         if len(ct) != 2 or not all(G.in_subgroup(c) for c in ct):
             return False, "malformed ciphertext"
@@ -273,18 +311,21 @@ def validate_tx(params, tx, seen):
         elif tx["channel"] != "remote":
             return False, "unknown channel"
         return True, "ok"
-    except (KeyError, TypeError, ValueError) as e:
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
         return False, f"malformed tx: {e!r}"
 
 
 def final_ballots(txs, contest):
-    """Per contest: last ballot per credential counts; any in-person ballot beats remote."""
+    """Per contest: an in-person ballot beats any remote one; otherwise the ballot the VOTER
+    numbered last counts. The voter's signed number decides, not the order writers chose."""
     latest = {}
     for tx in txs:
         if tx["contest"] != contest:
             continue
+        def rank(t):
+            return t["channel"] == "booth", t["seq"]
         cur = latest.get(tx["cred_pk"])
-        if tx["channel"] == "booth" or cur is None or cur["channel"] != "booth":
+        if cur is None or rank(tx) > rank(cur):
             latest[tx["cred_pk"]] = tx
     return [tuple(latest[k]["ct"]) for k in sorted(latest)], set(latest)
 
@@ -424,82 +465,114 @@ def count(contest, ballots):
 
 
 # ---------------------------------------------------------------- tally
-def run_tally(params, blocks, trustees, cid, n_mixers=3):
+def run_tally(params, blocks, close, trustees, cid):
     G, eid = params.G, params.election_id
     contest = params.contests[cid]
     codec = make_codec(G, contest)
-    txs = [tx for b in blocks for tx in b.txs]
-    cts, _ = final_ballots(txs, cid)
+    cts, _ = final_ballots([tx for b in blocks for tx in b.txs], cid)
     mixes, cur = [], cts
-    for k in range(n_mixers):   # in reality: independent organisations
+    for k in range(params.n_mixers):   # in reality: independent organisations
         out, proof = shuffle(G, params.election_pk, cur, label=(eid, cid, k))
         mixes.append({"out": out, "proof": proof})
         cur = out
-    decs, plains = [], []
-    for i, ct in enumerate(cur):
-        shares = {t.tid: t.partial_decrypt(ct, (eid, cid, "dec", i)) for t in trustees[:params.threshold]}
-        decs.append(shares)
-        plains.append(codec.decode(combine_decryption(G, ct, {k: v[0] for k, v in shares.items()})))
-    return {"input": cts, "mixes": mixes, "decryptions": decs,
-            "plaintexts": plains, "result": count(contest, plains)}
+    by_trustee = {t.tid: t.decrypt_contest(params, blocks, close, cid, mixes)
+                  for t in trustees[:params.threshold]}
+    decs = [{tid: shares[i] for tid, shares in by_trustee.items()} for i in range(len(cur))]
+    plains = [codec.decode(combine_decryption(G, ct, {tid: d for tid, (d, _) in shares.items()}))
+              for ct, shares in zip(cur, decs)]
+    return {"mixes": mixes, "decryptions": decs, "plaintexts": plains, "result": count(contest, plains)}
 
 
 # ---------------------------------------------------------------- verifier
-def verify_election(params, blocks, transcripts, issued_count):
-    """What ANY member of the public runs. Uses only public data.
-    transcripts: cid -> transcript, for every contest."""
-    G, eid = params.G, params.election_id
-    checks = []
+def need(cond, msg):
+    if not cond:
+        raise VerificationError(msg)
 
-    def need(cond, msg):
-        if not cond:
-            raise VerificationError(msg)
 
-    need(params.dkg_qualified and len(params.dkg_qualified) >= params.threshold,
-         "election key was not produced by a distributed key generation")
-    pk, pub = dkg_public(G, params.dkg_commitments, params.dkg_qualified, sorted(params.trustee_pub))
+def verify_params(params):
+    """Check the published parameters themselves; a rigged setup would undermine every later proof."""
+    G, k = params.G, params.threshold
+    need(G.is_valid(), "published group is not a safe-prime group with the standard generator")
+    ids = sorted(params.trustee_pub)
+    qualified = params.dkg_qualified
+    need(ids == list(range(1, len(ids) + 1)) and 1 <= k <= len(ids), "bad trustee set or threshold")
+    need(len(set(qualified)) == len(qualified) >= k and set(qualified) <= set(ids),
+         "election key was not produced by enough distinct trustees")
+    for d in qualified:
+        cs = params.dkg_commitments[d]
+        need(len(cs) == k and all(G.in_subgroup(c) for c in cs),
+             f"trustee {d}: commitments don't match the {k}-trustee threshold")
+    pk, pub = dkg_public(G, params.dkg_commitments, qualified, ids)
     need(pk == params.election_pk and pub == params.trustee_pub,
          "election key / trustee shares don't match the public DKG commitments")
-    checks.append(f"election key derived from public DKG commitments of {len(params.dkg_qualified)} "
-                  f"qualified trustees (no single party ever held it)")
-    ids = sorted(params.trustee_pub)[:params.threshold]
-    acc = 1
-    for i in ids:
-        acc = acc * pow(params.trustee_pub[i], lagrange(G, i, ids), G.p) % G.p
-    need(acc == params.election_pk, "trustee key shares inconsistent with election key")
-    checks.append("trustee key shares are consistent with the election public key")
+    keys = [*params.writer_pks.values(), *params.booth_pks.values(), pk]
+    need(all(G.in_subgroup(y) and y != 1 for y in keys) and len(set(keys)) == len(keys),
+         "invalid or duplicated public key")
+    need(params.writer_pks and params.issuer_keys and params.n_mixers >= 1, "missing writers, issuers or mixers")
 
-    quorum = 2 * ((len(params.writer_pks) - 1) // 3) + 1
-    prev, seen, txs = "genesis", set(), []
+
+def _count_sigs(params, sigs, msg):
+    return sum(1 for w, s in sigs.items()
+               if w in params.writer_pks and schnorr_verify(params.G, params.writer_pks[w], msg, s))
+
+
+def verify_chain(params, blocks, close):
+    """Returns every ballot tx on the closed chain, or raises."""
+    quorum = quorum_size(len(params.writer_pks))
+    prev, seen, txs = params.fingerprint(), set(), []
     for i, b in enumerate(blocks):
         need(b.height == i and b.prev == prev, f"block {i}: broken chain link")
         h = block_hash(b.height, b.prev, b.txs)
         need(h == b.hash, f"block {i}: hash mismatch (contents altered)")
-        good = {w for w, s in b.sigs.items()
-                if w in params.writer_pks and schnorr_verify(G, params.writer_pks[w], ("block", h), s)}
-        need(len(good) >= quorum, f"block {i}: only {len(good)} valid writer signatures, need {quorum}")
+        good = _count_sigs(params, b.sigs, ("block", h))
+        need(good >= quorum, f"block {i}: only {good} valid writer signatures, need {quorum}")
         for tx in b.txs:
             ok, why = validate_tx(params, tx, seen)
             need(ok, f"block {i}: invalid ballot tx ({why})")
             seen.add(tuple(tx["ct"]))
             txs.append(tx)
         prev = h
-    checks.append(f"{len(blocks)} blocks, each with a BFT quorum of writer signatures; {len(txs)} ballot txs all valid")
+    need(close, "chain has no closing certificate")
+    need(close["height"] == len(blocks) and close["head"] == prev,
+         "chain doesn't end where the writers certified (blocks dropped or added)")
+    need(_count_sigs(params, close["sigs"], close_message(len(blocks), prev)) >= quorum,
+         "closing certificate lacks a quorum of writer signatures")
+    return txs
+
+
+def verify_mixes(params, cts, cid, mixes):
+    """Returns the final shuffled ciphertexts, or raises."""
+    need(len(mixes) == params.n_mixers, f"{cid}: expected {params.n_mixers} mixers, got {len(mixes)}")
+    for k, mix in enumerate(mixes):
+        need(verify_shuffle(params.G, params.election_pk, cts, mix["out"], mix["proof"],
+                            label=(params.election_id, cid, k)), f"{cid}: mixer {k} shuffle proof FAILED")
+        cts = mix["out"]
+    return cts
+
+
+def verify_election(params, blocks, close, transcripts, issued_counts):
+    """What ANY member of the public runs, using only published data. Raises VerificationError."""
+    try:
+        return _verify_election(params, blocks, close, transcripts, issued_counts)
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError) as e:
+        raise VerificationError(f"malformed election record: {e!r}") from e
+
+
+def _verify_election(params, blocks, close, transcripts, issued_counts):
+    G, eid = params.G, params.election_id
+    verify_params(params)
+    checks = [f"parameters sound; election key built jointly by {len(params.dkg_qualified)} trustees"]
+    txs = verify_chain(params, blocks, close)
+    checks.append(f"{len(blocks)} blocks, each signed by a writer quorum, certified complete at close of polls; "
+                  f"{len(txs)} ballots all valid")
 
     voters = set()
     need(set(transcripts) == set(params.contests), "missing or extra contest transcript")
     for cid, contest in params.contests.items():
-        tr = transcripts[cid]
-        codec = make_codec(G, contest)
+        tr, codec = transcripts[cid], make_codec(G, contest)
         cts, creds = final_ballots(txs, cid)
         voters |= creds
-        need(canon(cts) == canon(tr["input"]), f"{cid}: tally input differs from ballots on chain")
-        need(len(tr["mixes"]) >= 1, f"{cid}: no mixing performed")
-        cur = cts
-        for k, mix in enumerate(tr["mixes"]):
-            need(verify_shuffle(G, params.election_pk, cur, mix["out"], mix["proof"], label=(eid, cid, k)),
-                 f"{cid}: mixer {k} shuffle proof FAILED")
-            cur = mix["out"]
+        cur = verify_mixes(params, cts, cid, tr["mixes"])
         need(len(cur) == len(tr["decryptions"]) == len(tr["plaintexts"]), f"{cid}: decryption count mismatch")
         plains = []
         for i, (ct, shares) in enumerate(zip(cur, tr["decryptions"])):
@@ -510,8 +583,13 @@ def verify_election(params, blocks, transcripts, issued_count):
             plains.append(codec.decode(combine_decryption(G, ct, dict(sorted(good.items())[:params.threshold]))))
         need(plains == tr["plaintexts"], f"{cid}: published ballots don't match decryptions")
         need(count(contest, plains) == tr["result"], f"{cid}: announced result is wrong")
-        checks.append(f"{cid}: re-vote rule, {len(tr['mixes'])} shuffle proofs, {len(plains)} decryption proofs OK; "
+        checks.append(f"{cid}: {len(tr['mixes'])} shuffles and {len(plains)} decryptions proven; "
                       f"recount agrees: {', '.join(tr['result']['elected'])}")
-    need(len(voters) <= issued_count, f"{len(voters)} credentials voted but only {issued_count} issued (ballot stuffing)")
-    checks.append(f"{len(voters)} distinct credentials voted <= {issued_count} credentials issued")
+
+    need(set(issued_counts) == set(params.issuer_keys), "an issuer hasn't published its credential count")
+    need(len(set(issued_counts.values())) == 1, f"issuers disagree on credentials issued: {issued_counts}")
+    issued = min(issued_counts.values())
+    need(len(voters) <= issued <= params.enrolled,
+         f"{len(voters)} credentials voted, {issued} issued, {params.enrolled} enrolled (ballot stuffing)")
+    checks.append(f"{len(voters)} credentials voted <= {issued} issued (all issuers agree) <= {params.enrolled} enrolled")
     return checks
